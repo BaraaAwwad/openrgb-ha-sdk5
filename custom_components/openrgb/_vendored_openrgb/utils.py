@@ -8,6 +8,7 @@ that modern OpenRGB servers sometimes emit (see upstream issues #90/#77).
 from __future__ import annotations
 
 import colorsys
+import logging
 import socket
 import struct
 from dataclasses import dataclass, field
@@ -15,10 +16,36 @@ from enum import IntEnum, IntFlag
 from typing import Any, BinaryIO, Iterator, Optional
 
 
+_LOGGER = logging.getLogger(__name__)
+
 HEADER_SIZE = 16
 
 CONNECTION_ERRORS = (ConnectionResetError, BrokenPipeError, TimeoutError, socket.timeout)
-PARSING_ERRORS = (UnicodeError, struct.error)
+# Anything that can come out of our parser on a malformed/unexpected payload.
+# We deliberately include StopIteration and generic ValueError (IntEnum misses
+# still raise ValueError in some Python versions even with _missing_) so that
+# a broken single device never wipes the whole device list.
+PARSING_ERRORS = (
+    UnicodeError,
+    struct.error,
+    StopIteration,
+    ValueError,
+)
+
+
+# ``IntFlag`` in Python 3.11+ rejects unknown bits by default, which breaks us
+# any time the OpenRGB server adds a new mode/zone/controller flag. Import the
+# ``KEEP`` boundary if available so we always parse flags defensively.
+try:  # pragma: no cover - version dependent
+    from enum import KEEP as _FLAG_KEEP  # type: ignore[attr-defined]
+except ImportError:  # Python < 3.11
+    _FLAG_KEEP = None  # type: ignore[assignment]
+
+
+def _flag_kwargs() -> dict:
+    if _FLAG_KEEP is not None:
+        return {"boundary": _FLAG_KEEP}
+    return {}
 
 
 # ---------------------------------------------------------------------------
@@ -43,7 +70,7 @@ class _TolerantIntEnum(IntEnum):
         return super()._missing_(value)
 
 
-class ModeFlags(IntFlag):
+class ModeFlags(IntFlag, **_flag_kwargs()):
     HAS_SPEED = 1 << 0
     HAS_DIRECTION_LR = 1 << 1
     HAS_DIRECTION_UD = 1 << 2
@@ -54,6 +81,18 @@ class ModeFlags(IntFlag):
     HAS_RANDOM_COLOR = 1 << 7
     MANUAL_SAVE = 1 << 8
     AUTOMATIC_SAVE = 1 << 9
+
+
+def _safe_flag(cls, value: int):
+    """Build an IntFlag from a raw int, keeping unknown bits on old Pythons."""
+    try:
+        return cls(value)
+    except ValueError:
+        # Older Pythons: mask off anything we don't know about.
+        known = 0
+        for member in cls.__members__.values():
+            known |= int(member)
+        return cls(value & known)
 
 
 class ModeDirections(_TolerantIntEnum):
@@ -99,6 +138,10 @@ class DeviceType(_TolerantIntEnum):
     UNKNOWN = 0xFFFF
 
 
+# Back-compat alias; older Python upstream spelled ``type`` as the argument.
+TYPE_TO_NAME = {t: t.name for t in DeviceType}
+
+
 class ZoneType(_TolerantIntEnum):
     SINGLE = 0
     LINEAR = 1
@@ -106,20 +149,21 @@ class ZoneType(_TolerantIntEnum):
     UNKNOWN = 0xFFFF
 
 
-class ZoneFlags(IntFlag):
+class ZoneFlags(IntFlag, **_flag_kwargs()):
     """Zone flags. Introduced in protocol v5."""
 
     NONE = 0
     RESIZE_EFFECTS_ONLY = 1 << 0
 
 
-class ControllerFlags(IntFlag):
+class ControllerFlags(IntFlag, **_flag_kwargs()):
     """Controller flags. Introduced in protocol v5."""
 
     NONE = 0
     LOCAL = 1 << 0
     REMOTE = 1 << 1
     VIRTUAL = 1 << 2
+    RESET_BEFORE_UPDATE = 1 << 8
 
 
 class PacketType(IntEnum):
@@ -348,7 +392,7 @@ class ModeData:
     def unpack(cls, data: Iterator[int], version: int, index: int = 0) -> "ModeData":
         name = parse_string(data)
         value = parse_var("i", data)
-        flags = ModeFlags(parse_var("I", data))
+        flags = _safe_flag(ModeFlags, parse_var("I", data))
         speed_min = parse_var("I", data)
         speed_max = parse_var("I", data)
         if version >= 3:
@@ -507,7 +551,7 @@ class ZoneData:
             segments = None
 
         if version >= 5:
-            flags = ZoneFlags(parse_var("I", data))
+            flags = _safe_flag(ZoneFlags, parse_var("I", data))
         else:
             flags = ZoneFlags.NONE
 
@@ -591,7 +635,12 @@ class ControllerData:
         return buff
 
     @classmethod
-    def unpack(cls, raw_data: bytes, version: int, start: int = 0) -> "ControllerData":
+    def _unpack_one(cls, raw_data: bytes, version: int) -> "ControllerData":
+        """Try to unpack ``raw_data`` using the exact ``version`` layout.
+
+        Raises on the first byte-level inconsistency so the caller can retry
+        with a lower protocol version as a fallback.
+        """
         data = iter(raw_data)
         parse_var("I", data)  # data_size, we already know the buffer length
         device_type = DeviceType(parse_var("i", data))
@@ -609,14 +658,8 @@ class ControllerData:
         led_alt_names: list[LEDAltName] = []
         flags = ControllerFlags.NONE
         if version >= 5:
-            # Be defensive: a server that claims v5 but truncates the packet
-            # should degrade gracefully rather than raise StopIteration.
-            try:
-                led_alt_names = parse_list(LEDAltName, data, version)
-                flags = ControllerFlags(parse_var("I", data))
-            except (StopIteration, struct.error):
-                led_alt_names = []
-                flags = ControllerFlags.NONE
+            led_alt_names = parse_list(LEDAltName, data, version)
+            flags = _safe_flag(ControllerFlags, parse_var("I", data))
 
         i = 0
         for zone in zones:
@@ -637,6 +680,47 @@ class ControllerData:
             led_alt_names,
             flags,
         )
+
+    @classmethod
+    def unpack(cls, raw_data: bytes, version: int, start: int = 0) -> "ControllerData":
+        """Unpack controller data, degrading through older versions on failure.
+
+        Some OpenRGB server builds advertise protocol 5 but still send device
+        blobs that look more like v4/v3 (or have one malformed nested struct).
+        We try the advertised version first, then walk downwards. This is the
+        same defensive strategy the OpenRGB GUI itself uses internally.
+        """
+        last_err: Optional[BaseException] = None
+        for try_version in range(version, -1, -1):
+            try:
+                result = cls._unpack_one(raw_data, try_version)
+            except PARSING_ERRORS as err:
+                last_err = err
+                _LOGGER.debug(
+                    "ControllerData unpack failed at version=%s: %s (%d-byte blob)",
+                    try_version,
+                    err,
+                    len(raw_data),
+                )
+                continue
+            if try_version != version:
+                _LOGGER.warning(
+                    "OpenRGB server claimed protocol %s but we had to parse the "
+                    "controller data as v%s. Some v5-only features will be "
+                    "unavailable for this device.",
+                    version,
+                    try_version,
+                )
+            return result
+
+        _LOGGER.error(
+            "Unable to parse OpenRGB controller payload at any protocol "
+            "version. First 64 bytes (hex): %s",
+            raw_data[:64].hex(),
+        )
+        raise ControllerParsingError(
+            "Unable to parse controller data at any protocol version"
+        ) from last_err
 
 
 @dataclass

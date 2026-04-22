@@ -90,6 +90,51 @@ Added entirely through the UI. Fields:
 | Host  | —              | IP/hostname of the machine running OpenRGB      |
 | Port  | 6742           | Port the SDK server listens on                  |
 
+## Troubleshooting — “it says connected but no devices / nothing applies”
+
+The most common cause is that the OpenRGB server advertises SDK v5 but sends
+you a controller payload this client can’t fully parse for *one specific
+device* — and with the stock integration a single bad device kills the whole
+list silently. **v1.1.0** fixes that. To confirm what’s going on on your setup,
+enable debug logs:
+
+1. In `configuration.yaml`, add:
+
+   ```yaml
+   logger:
+     default: info
+     logs:
+       custom_components.openrgb: debug
+       custom_components.openrgb._vendored_openrgb: debug
+   ```
+
+2. Restart Home Assistant and reload the OpenRGB integration.
+3. In **Settings → System → Logs → Load full logs**, search for `openrgb`.
+
+You should see lines like:
+
+- `Connected to OpenRGB at <host>:6742 using protocol v5 (server caps v5)` — the handshake succeeded.
+- `OpenRGB replied with N controllers` — how many devices the server sees.
+- `Got controller data for device #X: Y bytes (protocol v5)` — one line per device.
+- `OpenRGB coordinator refreshed K device(s) (protocol v5)` — how many survived parsing.
+
+If you see `Failed to parse controller data for device #X …` or
+`OpenRGB reported N controllers but only K parsed cleanly.`, copy the error
+line *and the accompanying `First 64 bytes: …` hex dump* and open an issue —
+that’s the exact blob the server is sending us, and we can add a targeted fix
+in the parser.
+
+If OpenRGB on the PC says “Client connected” but commands don’t actually
+change any LEDs, double-check that:
+
+- the active **mode** in OpenRGB supports per-LED color (e.g. *Direct* or
+  *Static*), because some modes (*Off*, *Spectrum Cycle*…) ignore colors from
+  the SDK by design;
+- nothing else is fighting for the device — closing the OpenRGB GUI usually
+  resolves duplicate-client squabbles;
+- you do not have OpenRGB Effects or another plugin driving the device in a
+  tight loop, which will overwrite anything the SDK client sends.
+
 ## About the patched `openrgb-python` library
 
 To avoid the wait for an upstream PyPI release, a patched fork of

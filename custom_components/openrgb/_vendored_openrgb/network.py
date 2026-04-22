@@ -7,6 +7,7 @@ the read loop.
 
 from __future__ import annotations
 
+import logging
 import platform
 import socket
 import struct
@@ -14,6 +15,8 @@ import threading
 from typing import Callable, Optional
 
 from . import utils
+
+_LOGGER = logging.getLogger(__name__)
 
 OPENRGB_PROTOCOL_VERSION = 5
 
@@ -60,26 +63,48 @@ class NetworkClient:
         if self.sock is not None:
             return
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.sock.settimeout(1.0)
+        # 2 seconds is generous for a handshake on localhost or LAN while
+        # keeping the "I'm talking to an ancient OpenRGB" fallback snappy.
+        self.sock.settimeout(2.0)
         try:
             self.sock.connect((self.address, self.port))
         except OSError:
             self.sock = None
             raise
 
-        self.send_header(
-            0, utils.PacketType.REQUEST_PROTOCOL_VERSION, struct.calcsize("I")
-        )
-        self.send_data(struct.pack("I", self._protocol_version), False)
         try:
+            self.send_header(
+                0, utils.PacketType.REQUEST_PROTOCOL_VERSION, struct.calcsize("I")
+            )
+            self.send_data(struct.pack("I", self._protocol_version), False)
             self.read()
-        except socket.timeout:
+        except utils.OpenRGBDisconnected as err:
+            # Very old servers don't reply to REQUEST_PROTOCOL_VERSION at all.
+            # Reopen the socket silently and proceed as a v0 client.
+            _LOGGER.warning(
+                "OpenRGB server at %s:%d did not respond to the protocol "
+                "handshake (%s); falling back to protocol v0.",
+                self.address,
+                self.port,
+                err,
+            )
             self._protocol_version = 0
-            try:
-                self.lock.release()
-            except RuntimeError:
-                pass
+            self.max_protocol_version = 0
+            self._release_lock()
+            # Re-establish the socket so subsequent calls don't see a closed FD.
+            self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self.sock.settimeout(2.0)
+            self.sock.connect((self.address, self.port))
+
         self.sock.settimeout(10.0)
+
+        _LOGGER.info(
+            "Connected to OpenRGB at %s:%d using protocol v%d (server caps v%d)",
+            self.address,
+            self.port,
+            self._protocol_version,
+            self.max_protocol_version,
+        )
 
         name_bytes = bytes(f"{self.name}\0", "utf-8")
         self.send_header(0, utils.PacketType.SET_CLIENT_NAME, len(name_bytes))
@@ -126,9 +151,11 @@ class NetworkClient:
         if not self.connected:
             raise utils.OpenRGBDisconnected()
 
-        header = bytearray(utils.HEADER_SIZE)
+        # Read the 16-byte header deterministically. ``recv_into`` may return
+        # fewer bytes if TCP splits the delivery, so loop until we have a
+        # complete header.
         try:
-            self.sock.recv_into(header)  # type: ignore[union-attr]
+            header = self._recv_exact(utils.HEADER_SIZE)
         except utils.CONNECTION_ERRORS as err:
             self.stop_connection()
             raise utils.OpenRGBDisconnected() from err
@@ -153,26 +180,48 @@ class NetworkClient:
             if packet_type == utils.PacketType.REQUEST_CONTROLLER_COUNT:
                 buff = struct.unpack("I", self._recv_exact(packet_size))
                 self._release_lock()
+                _LOGGER.debug(
+                    "OpenRGB replied with %d controllers", buff[0]
+                )
                 self.callback(device_id, packet_type, buff[0])
 
             elif packet_type == utils.PacketType.REQUEST_CONTROLLER_DATA:
                 data = self._recv_exact(packet_size)
                 self._release_lock()
+                _LOGGER.debug(
+                    "Got controller data for device #%d: %d bytes (protocol v%d)",
+                    device_id,
+                    len(data),
+                    self._protocol_version,
+                )
                 try:
-                    self.callback(
-                        device_id,
-                        packet_type,
-                        utils.ControllerData.unpack(data, self._protocol_version),
+                    controller_data = utils.ControllerData.unpack(
+                        data, self._protocol_version
                     )
                 except utils.PARSING_ERRORS as err:
-                    raise utils.ControllerParsingError(
-                        f"Unable to parse data from request `{packet_type}` "
-                        f"for device #{device_id}"
-                    ) from err
+                    # Per-device soft failure: we log and return a best-effort
+                    # empty stub so the rest of the device list survives.
+                    _LOGGER.error(
+                        "Failed to parse controller data for device #%d (%d "
+                        "bytes, protocol v%d): %s. First 64 bytes: %s",
+                        device_id,
+                        len(data),
+                        self._protocol_version,
+                        err,
+                        data[:64].hex(),
+                    )
+                    self.callback(device_id, packet_type, None)
+                else:
+                    self.callback(device_id, packet_type, controller_data)
 
             elif packet_type == utils.PacketType.DEVICE_LIST_UPDATED:
-                assert device_id == 0 and packet_size == 0
-                self.read()
+                # DEVICE_LIST_UPDATED is a zero-body push notification from the
+                # server. We just have to poke the client so it re-requests
+                # the device list. The old upstream implementation called
+                # ``self.read()`` here which blocked waiting for a packet that
+                # never comes.
+                self._drain(packet_size)
+                self._release_lock()
                 self.callback(device_id, packet_type, 0)
 
             elif packet_type == utils.PacketType.REQUEST_PROTOCOL_VERSION:
@@ -215,6 +264,11 @@ class NetworkClient:
 
             else:
                 # Unknown or unsupported packet type: drain the body and move on.
+                _LOGGER.debug(
+                    "Ignoring unknown OpenRGB packet type=%s size=%d",
+                    raw_type,
+                    packet_size,
+                )
                 self._drain(packet_size)
                 self._release_lock()
 
@@ -288,10 +342,7 @@ class NetworkClient:
                 int(packet_type),
                 packet_size,
             )
-            sent = self.sock.send(data, NOSIGNAL)  # type: ignore[union-attr]
-            if sent != len(data):
-                self.stop_connection()
-                raise utils.OpenRGBDisconnected()
+            self.sock.sendall(data)  # type: ignore[union-attr]
 
             # Only release immediately for "fire-and-forget" packets.
             if (
@@ -316,10 +367,11 @@ class NetworkClient:
         if not self.connected:
             raise utils.OpenRGBDisconnected()
         try:
-            sent = self.sock.send(data, NOSIGNAL)  # type: ignore[union-attr]
-            if sent != len(data):
-                self.stop_connection()
-                raise utils.OpenRGBDisconnected()
+            # ``sendall`` guarantees the entire buffer reaches the socket, or
+            # raises. This matters for color updates that can be kilobytes long
+            # on matrix devices where a short ``send`` would desync the wire
+            # protocol and the OpenRGB v5 server would silently disconnect us.
+            self.sock.sendall(data)  # type: ignore[union-attr]
             if release_lock:
                 self._release_lock()
         except utils.CONNECTION_ERRORS as err:

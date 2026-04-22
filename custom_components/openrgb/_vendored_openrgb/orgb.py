@@ -11,6 +11,7 @@ Forked from upstream ``openrgb-python``. The only behavioural changes are:
 
 from __future__ import annotations
 
+import logging
 import platform
 import struct
 import warnings
@@ -20,6 +21,8 @@ from typing import Any, Optional, Union
 from . import utils
 from .network import NetworkClient
 from .plugins import ORGBPlugin, create_plugin
+
+_LOGGER = logging.getLogger(__name__)
 
 
 class LED(utils.RGBObject):
@@ -408,15 +411,35 @@ class OpenRGBClient(utils.RGBObject):
                 self.device_num = data
                 self.devices = [None for _ in range(self.device_num)]  # type: ignore[list-item]
                 for x in range(self.device_num):
-                    self.comms.requestDeviceData(x)
+                    try:
+                        self.comms.requestDeviceData(x)
+                    except Exception as err:  # noqa: BLE001
+                        # We never want one device to break the loop.
+                        _LOGGER.error(
+                            "Failed to fetch OpenRGB device #%d: %s", x, err
+                        )
         elif packet_type == utils.PacketType.REQUEST_CONTROLLER_DATA:
+            if data is None:
+                _LOGGER.warning(
+                    "OpenRGB device #%d could not be parsed; skipping.", device
+                )
+                return
             try:
+                if device >= len(self.devices):
+                    self.comms.requestDeviceNum()
+                    return
                 if self.devices[device] is None:
                     self.devices[device] = Device(data, device, self.comms)
                 else:
                     self.devices[device]._update(data)  # type: ignore[union-attr]
-            except IndexError:
-                self.comms.requestDeviceNum()
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.error(
+                    "Failed to materialise OpenRGB device #%d (%s): %s",
+                    device,
+                    getattr(data, "name", "?"),
+                    err,
+                    exc_info=True,
+                )
         elif packet_type == utils.PacketType.DEVICE_LIST_UPDATED:
             self.device_num = 0
             self.comms.requestDeviceNum()
@@ -573,11 +596,33 @@ class OpenRGBClient(utils.RGBObject):
     def update(self):
         self.comms.requestDeviceNum()
         for x in range(self.device_num):
-            self.comms.requestDeviceData(x)
+            try:
+                self.comms.requestDeviceData(x)
+            except Exception as err:  # noqa: BLE001 - keep polling the rest
+                _LOGGER.error(
+                    "Error refreshing OpenRGB device #%d: %s", x, err
+                )
+        # Drop any devices that never materialised so downstream consumers
+        # don't trip over ``None`` entries.
+        before = len(self.devices)
+        self.devices = [d for d in self.devices if d is not None]
+        self.device_num = len(self.devices)
+        if len(self.devices) != before:
+            _LOGGER.warning(
+                "OpenRGB reported %d controllers but only %d parsed cleanly.",
+                before,
+                len(self.devices),
+            )
         if self.comms._protocol_version >= 2:
-            self.update_profiles()
+            try:
+                self.update_profiles()
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.debug("Profile list update failed: %s", err)
         if self.comms._protocol_version >= 4:
-            self.update_plugins()
+            try:
+                self.update_plugins()
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.debug("Plugin list update failed: %s", err)
 
     def update_profiles(self):
         self.comms.requestProfileList()

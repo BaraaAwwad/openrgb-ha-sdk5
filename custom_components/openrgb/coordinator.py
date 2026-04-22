@@ -90,7 +90,26 @@ class OpenRGBCoordinator(DataUpdateCoordinator[dict[str, Device]]):
                     },
                 ) from err
 
-        return {self._get_device_key(device): device for device in self.client.devices}
+        result: dict[str, Device] = {}
+        for device in self.client.devices:
+            if device is None:
+                continue
+            try:
+                key = self._get_device_key(device)
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.warning(
+                    "Skipping OpenRGB device %r: could not compute key: %s",
+                    getattr(device, "name", "?"),
+                    err,
+                )
+                continue
+            result[key] = device
+        _LOGGER.debug(
+            "OpenRGB coordinator refreshed %d device(s) (protocol v%s)",
+            len(result),
+            self.client.protocol_version,
+        )
+        return result
 
     def _client_update(self) -> None:
         try:

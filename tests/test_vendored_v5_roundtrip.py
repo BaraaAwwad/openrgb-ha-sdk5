@@ -180,6 +180,43 @@ class RoundtripTests(unittest.TestCase):
         # No NetworkClient required because create_plugin returns None early.
         self.assertIsNone(create_plugin(fake_plugin, None))  # type: ignore[arg-type]
 
+    def test_unknown_intflag_bits_are_preserved(self):
+        # Simulate a future OpenRGB server that adds a new controller flag
+        # bit at position 5 (not yet defined in ControllerFlags).
+        future_bits = int(utils.ControllerFlags.LOCAL) | (1 << 5)
+        flags = utils._safe_flag(utils.ControllerFlags, future_bits)
+        # The known LOCAL bit must survive and we must not crash on the
+        # unknown bit.
+        self.assertIn(utils.ControllerFlags.LOCAL, flags)
+        self.assertEqual(int(flags) & int(utils.ControllerFlags.LOCAL),
+                         int(utils.ControllerFlags.LOCAL))
+
+        # Same for ZoneFlags / ModeFlags.
+        zone_flags = utils._safe_flag(utils.ZoneFlags, 0xFF)
+        self.assertIn(utils.ZoneFlags.RESIZE_EFFECTS_ONLY, zone_flags)
+
+        mode_flags = utils._safe_flag(utils.ModeFlags, 0xFFFF)
+        self.assertIn(utils.ModeFlags.HAS_SPEED, mode_flags)
+        self.assertIn(utils.ModeFlags.AUTOMATIC_SAVE, mode_flags)
+
+    def test_malformed_payload_raises_controller_parsing_error(self):
+        # A completely bogus payload must raise ControllerParsingError, not
+        # bubble up a random struct/StopIteration/UnicodeError that would
+        # crash the whole device-list loop.
+        bogus = struct.pack("I", 8) + b"\x00" * 4
+        with self.assertRaises(utils.ControllerParsingError):
+            utils.ControllerData.unpack(bogus, 5)
+
+    def test_v5_server_sending_v4_payload_falls_back(self):
+        # The server claims v5 but ships a v4-shaped controller blob (no
+        # led_alt_names, no controller_flags). The parser should transparently
+        # retry with version=4 and succeed.
+        data = _build_controller_payload(4)
+        controller = utils.ControllerData.unpack(data, 5)
+        self.assertEqual(controller.name, "Test Keyboard")
+        self.assertEqual(controller.led_alt_names, [])
+        self.assertEqual(controller.flags, utils.ControllerFlags.NONE)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
