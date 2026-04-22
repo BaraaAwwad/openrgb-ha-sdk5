@@ -1,0 +1,48 @@
+{
+  "config": {
+    "abort": {
+      "already_configured": "Device is already configured",
+      "reconfigure_successful": "Re-configuration was successful"
+    },
+    "error": {
+      "cannot_connect": "Failed to connect",
+      "invalid_host": "Invalid hostname or IP address",
+      "unknown": "Unexpected error"
+    },
+    "step": {
+      "reconfigure": {
+        "data": {
+          "host": "Host",
+          "port": "Port"
+        },
+        "data_description": {
+          "host": "The IP address or hostname of the computer running the OpenRGB SDK server.",
+          "port": "The port number that the OpenRGB SDK server is running on (default 6742)."
+        },
+        "description": "Update the connection settings for your OpenRGB SDK server.",
+        "title": "Reconfigure OpenRGB SDK server"
+      },
+      "user": {
+        "data": {
+          "host": "Host",
+          "name": "Name",
+          "port": "Port"
+        },
+        "data_description": {
+          "host": "The IP address or hostname of the computer running the OpenRGB SDK server.",
+          "name": "A name for this integration entry, like the name of the computer running the OpenRGB SDK server.",
+          "port": "The port number that the OpenRGB SDK server is running on (default 6742)."
+        },
+        "description": "Set up your OpenRGB SDK server (v0.9 through v1.0/SDK v5 supported).",
+        "title": "Set up OpenRGB SDK server"
+      }
+    }
+  },
+  "entity": {
+    "select": {
+      "profile": {
+        "name": "Profile"
+      }
+    }
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "name": "OpenRGB (SDK v5)",
+  "render_readme": true,
+  "homeassistant": "2024.10.0",
+  "country": ["US", "GB", "DE"],
+  "zip_release": false
+}
