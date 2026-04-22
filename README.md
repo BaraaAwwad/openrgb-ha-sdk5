@@ -32,6 +32,33 @@ Core, and fixes the crashes you get with OpenRGB 1.0 + modern hardware:
 3. No firewall between Home Assistant and the machine running OpenRGB. The
    default port is **6742**.
 
+## Publish this repo to GitHub (no “device code” / broken browser flow)
+
+If `gh auth login` or GitHub’s device page does not work in your environment, use a **Personal Access Token** and plain `git`. Your project is already a git repo with an initial commit on branch `main`.
+
+1. On GitHub (normal website): **New repository** → name it e.g. `openrgb-ha-sdk5` → **Public** → **do not** add README / .gitignore / license (keep it empty).
+2. Create a token: **GitHub → Settings → Developer settings → Personal access tokens**.  
+   - **Fine-grained:** your account, repository access = only this repo, **Contents: Read and write**.  
+   - Or **Classic:** enable **`repo`** scope.
+3. In a terminal:
+
+```bash
+cd /Users/bara/src/openRGB-integration
+git remote add origin https://github.com/YOUR_USER/openrgb-ha-sdk5.git
+git push -u origin main
+```
+
+When Git asks for a password, paste the **token** (not your GitHub account password).
+
+4. Optional: tag a release for HACS:
+
+```bash
+git tag -a v1.0.0 -m "v1.0.0"
+git push origin v1.0.0
+```
+
+5. In `custom_components/openrgb/manifest.json`, set `documentation` and `issue_tracker` to your real repo URL, commit, and push again.
+
 ## Installation
 
 ### Option A — HACS (recommended)
